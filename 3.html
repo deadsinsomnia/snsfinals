@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Advanced Pitch Detector</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<style>
+:root {
+    --primary: #4F46E5;
+    --secondary: #06B6D4;
+    --bg: #F8FAFC;
+    --card-bg: #FFFFFF;
+    --text-dark: #1E293B;
+    --radius: 16px;
+    --shadow: 0 4px 18px rgba(0,0,0,0.08);
+}
+[data-theme="dark"] {
+    --bg: #0F172A;
+    --card-bg: #1E293B;
+    --text-dark: #F1F5F9;
+    --shadow: 0 4px 18px rgba(255,255,255,0.05);
+}
+body {
+    font-family: "Segoe UI", Arial;
+    background: var(--bg);
+    color: var(--text-dark);
+    padding: 30px;
+    max-width: 1000px;
+    margin: auto;
+    transition: background 0.3s, color 0.3s;
+}
+h1 { text-align:center; color: var(--primary); }
+.card { background: var(--card-bg); border-radius: var(--radius); padding: 25px; box-shadow: var(--shadow); margin-top: 30px; animation: fadeIn 0.5s; }
+@keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+input[type="file"], button { padding: 12px 20px; background: var(--primary); color:white; border-radius:10px; border:none; cursor:pointer; margin:10px; transition:0.3s; }
+input[type="file"]:hover, button:hover { background: #3730A3; }
+.toggle-btn { float:right; margin-top:-70px; }
+#audioPlayer { width:100%; margin-top:20px; display:none; }
+.canvas { background:#071022; border-radius:8px; padding:8px; width:100%; }
+</style>
+</head>
+<body data-theme="light">
+
+<h1>🎤 Advanced Pitch Detector </h1>
+<button class="toggle-btn" onclick="toggleTheme()">🌙 / ☀️</button>
+
+<center>
+<input type="file" id="fileInput" accept="audio/*">
+<button id="playBtn" disabled>▶ Play</button>
+<audio id="audioPlayer" controls></audio>
+</center>
+
+<div class="card">
+    <h2>Dominant Pitch (Live)</h2>
+    <div style="font-size:22px;">
+        <b id="liveHz" style="color:var(--secondary)">— Hz</b> →
+        <b id="liveNote" style="color:var(--primary)">—</b>
+    </div>
+</div>
+
+<div class="card">
+    <h2>Final Dominant Note</h2>
+    <div style="font-size:22px;">
+        <b id="finalHz" style="color:var(--secondary)">— Hz</b> →
+        <b id="finalNote" style="color:var(--primary)">—</b>
+    </div>
+</div>
+
+<div class="card">
+    <h2>Pitch History</h2>
+    <canvas id="chart" height="120" class="canvas"></canvas>
+</div>
+
+<div class="card">
+    <h2>Live Spectrogram</h2>
+    <canvas id="spec" height="220" class="canvas"></canvas>
+</div>
+
+<script>
+/* ---------------- Dark Mode ---------------- */
+function toggleTheme() {
+    document.body.dataset.theme = document.body.dataset.theme==="light"?"dark":"light";
+}
+
+/* ---------------- Utilities ---------------- */
+function toNoteName(freq){
+    if(!freq||freq<=0) return "—";
+    const n = Math.round(12*Math.log2(freq/440)+69);
+    const names=["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
+    return names[n%12] + (Math.floor(n/12)-1);
+}
+
+/* ---------------- FFT Dominant Note ---------------- */
+function getDominantFreq(buffer, sampleRate){
+    const N = buffer.length;
+    const fft = new Float32Array(N/2);
+    for(let k=0;k<N/2;k++){
+        let re=0, im=0;
+        for(let n=0;n<N;n++){
+            const angle = 2*Math.PI*k*n/N;
+            re += buffer[n]*Math.cos(angle);
+            im -= buffer[n]*Math.sin(angle);
+        }
+        fft[k] = Math.sqrt(re*re + im*im);
+    }
+    let maxIndex=0;
+    for(let i=1;i<fft.length;i++) if(fft[i]>fft[maxIndex]) maxIndex=i;
+    return maxIndex*sampleRate/N;
+}
+
+/* ---------------- Spectrogram ---------------- */
+const specCanvas = document.getElementById("spec");
+const specCtx = specCanvas.getContext("2d");
+specCanvas.width = specCanvas.clientWidth;
+specCanvas.height = specCanvas.clientHeight;
+
+/* ---------------- Chart ---------------- */
+const ctx = document.getElementById("chart").getContext("2d");
+const pitchHistory = [];
+const chart = new Chart(ctx, {
+    type: "line",
+    data: { labels: [], datasets:[{data:[], borderColor:"#4F46E5", pointRadius:0, borderWidth:2}]},
+    options: { scales:{ x:{display:false}, y:{min:40, max:2000}}, animation:false, plugins:{legend:{display:false}} }
+});
+
+/* ---------------- Audio ---------------- */
+let audioContext, analyser, sourceNode, frame, running=false;
+
+document.getElementById("fileInput").addEventListener("change", e=>{
+    const file=e.target.files[0];
+    if(!file) return;
+    const audio=document.getElementById("audioPlayer");
+    audio.src=URL.createObjectURL(file);
+    audio.style.display="block";
+    document.getElementById("playBtn").disabled=false;
+});
+
+document.getElementById("playBtn").addEventListener("click", async ()=>{
+    const audio=document.getElementById("audioPlayer");
+
+    // Reset chart and pitch history
+    pitchHistory.length = 0;
+    chart.data.labels = [];
+    chart.data.datasets[0].data = [];
+    chart.update();
+
+    if(!audioContext) audioContext=new AudioContext();
+
+    if(!sourceNode){ // Only create once
+        sourceNode = audioContext.createMediaElementSource(audio);
+        analyser = audioContext.createAnalyser();
+        analyser.fftSize=2048;
+        sourceNode.connect(analyser); 
+        analyser.connect(audioContext.destination);
+        frame = new Float32Array(analyser.fftSize);
+    }
+
+    await audio.play();
+    running=true;
+
+    audio.onended = ()=>{
+        if(pitchHistory.length>0){
+            const sumFreq = pitchHistory.reduce((a,b)=>a+b,0);
+            const avgFreq = sumFreq / pitchHistory.length;
+            document.getElementById("finalHz").textContent = avgFreq.toFixed(1) + " Hz";
+            document.getElementById("finalNote").textContent = toNoteName(avgFreq);
+        }
+        running=false;
+    };
+
+    const loop=()=>{
+        if(!running) return;
+        analyser.getFloatTimeDomainData(frame);
+        const domFreq = getDominantFreq(frame,audioContext.sampleRate);
+        if(domFreq>40 && domFreq<2000){
+            document.getElementById("liveHz").textContent = domFreq.toFixed(1)+" Hz";
+            document.getElementById("liveNote").textContent = toNoteName(domFreq);
+            pitchHistory.push(domFreq);
+
+            // Update chart
+            chart.data.labels = pitchHistory.map((_,i)=>i);
+            chart.data.datasets[0].data = pitchHistory;
+            chart.update("none");
+        }
+        drawSpectrogram();
+        requestAnimationFrame(loop);
+    };
+    loop();
+});
+
+
+/* ---------------- Draw Spectrogram ---------------- */
+function drawSpectrogram(){
+    if(!analyser) return;
+    const freqData = new Uint8Array(analyser.frequencyBinCount);
+    analyser.getByteFrequencyData(freqData);
+    const w = specCanvas.width, h = specCanvas.height;
+    specCtx.drawImage(specCanvas,-2,0,w,h);
+    specCtx.fillStyle="#000"; specCtx.fillRect(w-2,0,2,h);
+    for(let i=0;i<freqData.length;i++){
+        const val=freqData[i]; const y = h - (i*h/freqData.length);
+        specCtx.fillStyle=`rgb(${val},${val/2},0)`; specCtx.fillRect(w-2,y,2,1);
+    }
+}
+</script>
+</body>
+</html>
