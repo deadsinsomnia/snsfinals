@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Advanced Pitch Detector</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+
+<style>
+    :root {
+        --primary: #4F46E5;
+        --secondary: #06B6D4;
+        --bg: #F8FAFC;
+        --card-bg: #FFFFFF;
+        --text-dark: #1E293B;
+        --text-light: #64748B;
+        --radius: 16px;
+        --shadow: 0 4px 18px rgba(0,0,0,0.08);
+    }
+
+    [data-theme="dark"] {
+        --bg: #0F172A;
+        --card-bg: #1E293B;
+        --text-dark: #F1F5F9;
+        --shadow: 0 4px 18px rgba(255,255,255,0.05);
+    }
+
+    body {
+        font-family: "Segoe UI", Arial;
+        background: var(--bg);
+        color: var(--text-dark);
+        padding: 30px;
+        max-width: 1000px;
+        margin: auto;
+        transition: background 0.3s, color 0.3s;
+    }
+
+    h1 {
+        text-align: center;
+        color: var(--primary);
+    }
+
+    .card {
+        background: var(--card-bg);
+        border-radius: var(--radius);
+        padding: 25px;
+        box-shadow: var(--shadow);
+        margin-top: 30px;
+        animation: fadeIn 0.5s;
+    }
+
+    @keyframes fadeIn {
+        from { opacity: 0; transform: translateY(10px); }
+        to { opacity: 1; transform: translateY(0); }
+    }
+
+    input[type="file"], button {
+        padding: 12px 20px;
+        background: var(--primary);
+        color: white;
+        border-radius: 10px;
+        border: none;
+        cursor: pointer;
+        margin: 10px;
+        transition: 0.3s;
+    }
+
+    input[type="file"]:hover, button:hover {
+        background: #3730A3;
+    }
+
+    .toggle-btn {
+        float: right;
+        margin-top: -70px;
+    }
+
+    #loader {
+        display: none;
+        text-align: center;
+        font-size: 18px;
+        margin-top: 10px;
+    }
+
+    #spectrogramCanvas {
+        width: 100%;
+        height: 300px;
+        background: black;
+        border-radius: 10px;
+    }
+
+    table {
+        width: 100%;
+        margin-top: 20px;
+        border-collapse: collapse;
+    }
+    th {
+        background: var(--primary);
+        color: white;
+    }
+    th, td {
+        padding: 10px;
+        border: 1px solid #E2E8F0;
+        text-align: center;
+    }
+</style>
+</head>
+<body data-theme="light">
+
+<h1>🎤 Advanced Pitch Detection Web App</h1>
+
+<button class="toggle-btn" onclick="toggleTheme()">🌙 / ☀️</button>
+
+<center>
+    <input type="file" id="fileInput" accept=".m4a,audio/*">
+    <button onclick="startMic()">🎙 Use Microphone</button>
+</center>
+
+<div id="loader">⏳ Processing audio… Please wait…</div>
+
+<audio id="audioPlayer" controls style="width:100%; margin-top:20px; display:none;"></audio>
+
+<div id="result" class="card"></div>
+
+<div class="card">
+    <h2>Time-Domain Waveform</h2>
+    <canvas id="timeCanvas"></canvas>
+</div>
+
+<div class="card">
+    <h2>Frequency-Domain Spectrum</h2>
+    <canvas id="freqCanvas"></canvas>
+</div>
+
+<div class="card">
+    <h2>Spectrogram</h2>
+    <canvas id="spectrogramCanvas"></canvas>
+</div>
+
+<div class="card">
+    <h2>Sampled Amplitude Table</h2>
+    <table id="ampTable"></table>
+</div>
+
+<script>
+/* ---------------- DARK MODE TOGGLE ---------------- */
+function toggleTheme() {
+    const body = document.body;
+    body.dataset.theme = body.dataset.theme === "light" ? "dark" : "light";
+}
+
+/* ---------------- UTIL FUNCTIONS ---------------- */
+function hzToNote(freq) {
+    if (freq <= 0) return "N/A";
+    const names = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+    const n = Math.round(12 * Math.log2(freq / 440) + 69);
+    return names[n % 12] + (Math.floor(n / 12) - 1);
+}
+function findPeaks(spectrum) {
+    const maxVal = Math.max(...spectrum);
+    const threshold = maxVal * 0.1;
+    let peaks = [];
+    for (let i = 1; i < spectrum.length - 1; i++) {
+        if (spectrum[i] > threshold &&
+            spectrum[i] >= spectrum[i - 1] &&
+            spectrum[i] >= spectrum[i + 1]) {
+            peaks.push(i);
+        }
+    }
+    return peaks;
+}
+
+/* ---------------- SPECTROGRAM ---------------- */
+function drawSpectrogram(samples, fftSize, sampleRate) {
+    const canvas = document.getElementById("spectrogramCanvas");
+    const ctx = canvas.getContext("2d");
+    const width = canvas.width;
+    const height = canvas.height;
+
+    let offset = 0;
+    const hop = fftSize / 2;
+
+    ctx.clearRect(0,0,width,height);
+
+    while (offset + fftSize < samples.length) {
+        let segment = samples.slice(offset, offset + fftSize);
+
+        // simple FFT computation
+        let magnitude = new Array(fftSize/2).fill(0);
+        for (let k = 0; k < fftSize / 2; k++) {
+            let real = 0, imag = 0;
+            for (let n = 0; n < fftSize; n++) {
+                const angle = (2 * Math.PI * k * n) / fftSize;
+                real += segment[n] * Math.cos(angle);
+                imag -= segment[n] * Math.sin(angle);
+            }
+            magnitude[k] = Math.sqrt(real*real + imag*imag);
+        }
+
+        for (let i = 0; i < magnitude.length; i++) {
+            const intensity = Math.min(255, magnitude[i] * 4);
+            ctx.fillStyle = `rgb(${intensity}, ${intensity/4}, 0)`; // heat color
+            ctx.fillRect(offset / 10, height - i/2, 2, 2);
+        }
+
+        offset += hop;
+    }
+}
+
+/* ---------------- MAIN PROCESSING ---------------- */
+async function processAudioBuffer(audioBuffer) {
+    const loader = document.getElementById("loader");
+    loader.style.display = "block";
+
+    setTimeout(async () => {  
+
+        const samples = audioBuffer.getChannelData(0);
+        const fs = audioBuffer.sampleRate;
+        const N = samples.length;
+
+        const windowed = samples.map((x,i)=>x*(0.5 - 0.5*Math.cos(2*Math.PI*i/(N-1))));
+
+        const fft = new Float32Array(N/2);
+        for (let k = 0; k < N/2; k++) {
+            let r = 0, im = 0;
+            for (let n = 0; n < N; n++) {
+                const angle = (2*Math.PI*k*n)/N;
+                r += windowed[n] * Math.cos(angle);
+                im -= windowed[n] * Math.sin(angle);
+            }
+            fft[k] = Math.sqrt(r*r + im*im);
+        }
+
+        const freqs = Array.from({length:N/2}, (_,i)=>i*fs/N);
+
+        const peaks = findPeaks(fft);
+        let f0 = 0;
+
+        if (peaks.length > 0) {
+            const dom = peaks.reduce((a,b)=>fft[a]>fft[b]?a:b);
+            f0 = freqs[dom];
+        }
+
+        const note = hzToNote(f0);
+
+        document.getElementById("result").innerHTML = `
+            <h2>Detected Pitch</h2>
+            <p style="font-size:22px;">
+                <b style="color:var(--secondary);">${f0.toFixed(1)} Hz</b> → 
+                <b style="color:var(--primary);">${note}</b>
+            </p>
+        `;
+
+        new Chart(document.getElementById("timeCanvas"), {
+            type: "line",
+            data: {
+                labels: Array.from(samples).slice(0,5000).map((_,i)=>i/fs),
+                datasets: [{
+                    label: "Amplitude",
+                    data: Array.from(samples).slice(0,5000),
+                    borderColor: "#4F46E5",
+                    pointRadius: 0
+                }]
+            }
+        });
+
+        new Chart(document.getElementById("freqCanvas"), {
+            type: "line",
+            data: {
+                labels: freqs,
+                datasets: [{
+                    label: "Spectrum",
+                    data: fft,
+                    borderColor: "#06B6D4",
+                    pointRadius: 0
+                }]
+            }
+        });
+
+        let table = `<tr><th>Freq (Hz)</th><th>Amplitude</th></tr>`;
+        const step = Math.floor(freqs.length / 50);
+
+        for (let i = 0; i < freqs.length; i+=step) {
+            table += `<tr>
+                        <td>${freqs[i].toFixed(1)}</td>
+                        <td>${fft[i].toFixed(4)}</td>
+                      </tr>`;
+        }
+        document.getElementById("ampTable").innerHTML = table;
+
+        drawSpectrogram(samples, 2048, fs);
+
+        loader.style.display = "none";
+    }, 300);
+}
+
+/* ---------------- FILE UPLOAD ---------------- */
+document.getElementById("fileInput").addEventListener("change", async function () {
+    const file = this.files[0];
+    if (!file) return;
+
+    const arrayBuffer = await file.arrayBuffer();
+    const audioCtx = new AudioContext();
+    const audioData = await audioCtx.decodeAudioData(arrayBuffer);
+
+    const player = document.getElementById("audioPlayer");
+    player.src = URL.createObjectURL(file);
+    player.style.display = "block";
+
+    processAudioBuffer(audioData);
+});
+
+/* ---------------- MICROPHONE MODE ---------------- */
+async function startMic() {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const audioCtx = new AudioContext();
+    const source = audioCtx.createMediaStreamSource(stream);
+    const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+
+    source.connect(processor);
+    processor.connect(audioCtx.destination);
+
+    processor.onaudioprocess = function (e) {
+        processAudioBuffer(audioCtx.createBuffer(1, e.inputBuffer.length, audioCtx.sampleRate));
+    };
+}
+</script>
+
+</body>
+</html>
