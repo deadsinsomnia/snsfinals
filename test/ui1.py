@@ -6,13 +6,16 @@ import time
 import tkinter as tk
 from tkinter import ttk
 import threading
-import math
+from scipy import signal
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.figure import Figure
 
 # ----------------- Configuration -----------------
 NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
-FRAME_SIZE = 16384
-HOP_SIZE = 2048
-PITCH_MIN = 60
+FRAME_SIZE = 4096
+HOP_SIZE = 1024
+PITCH_MIN = 80      
 PITCH_MAX = 1000
 
 # Circular buffer for audio
@@ -20,7 +23,7 @@ audio_buffer = None
 is_running = False
 
 # Pitch history for median filtering
-pitch_history = deque(maxlen=5)
+pitch_history = deque(maxlen=3)
 
 # ----------------- Frequency to Note -----------------
 def hz_to_note(freq):
@@ -31,20 +34,22 @@ def hz_to_note(freq):
     note = NOTE_NAMES[n % 12]
     octave = n // 12 - 1
     cents = 1200 * np.log2(freq / (440 * 2**((n-69)/12)))
-    return f"{note}{octave}", freq, cents, n % 12
+    return f"{note}{octave}", freq, cents
 
 # ----------------- YIN Algorithm -----------------
 def yin_pitch(frame, sample_rate, threshold=0.15):
-    """YIN algorithm for fundamental frequency detection - optimized for guitar and piano."""
+    """YIN algorithm for fundamental frequency detection."""
     window = np.hanning(len(frame))
     frame = frame * window
     
     tau_max = len(frame) // 2
     diff = np.zeros(tau_max)
     
+    # Step 1: Difference function
     for tau in range(1, tau_max):
         diff[tau] = np.sum((frame[:-tau] - frame[tau:]) ** 2)
     
+    # Step 2: Cumulative mean normalized difference
     cmnd = np.ones(tau_max)
     cmnd[0] = 1
     
@@ -54,6 +59,7 @@ def yin_pitch(frame, sample_rate, threshold=0.15):
         else:
             cmnd[tau] = 1
     
+    # Step 3: Find first minimum below threshold
     tau_min = int(sample_rate / PITCH_MAX)
     tau_max_limit = int(sample_rate / PITCH_MIN)
     
@@ -61,45 +67,18 @@ def yin_pitch(frame, sample_rate, threshold=0.15):
         tau_max_limit = len(cmnd) - 1
     
     tau = tau_min
-    candidates = []
     
     while tau < tau_max_limit:
         if cmnd[tau] < threshold:
-            start_tau = tau
-            while tau + 1 < tau_max_limit and cmnd[tau + 1] < cmnd[tau]:
-                tau += 1
-            candidates.append((tau, cmnd[tau]))
-            tau += 1
+            if tau > 0 and tau < len(cmnd) - 1:
+                if cmnd[tau] <= cmnd[tau - 1] and cmnd[tau] <= cmnd[tau + 1]:
+                    break
         tau += 1
     
-    if not candidates and threshold < 0.5:
-        return yin_pitch(frame, sample_rate, threshold=threshold + 0.1)
+    if tau >= tau_max_limit:
+        tau = tau_min + np.argmin(cmnd[tau_min:tau_max_limit])
     
-    if not candidates:
-        return None
-    
-    best_candidate = None
-    best_score = float('inf')
-    
-    for tau, cmnd_val in candidates:
-        freq = sample_rate / tau
-        
-        is_likely_harmonic = False
-        for other_tau, _ in candidates:
-            other_freq = sample_rate / other_tau
-            for harmonic in [2, 3, 4]:
-                if abs(freq - other_freq * harmonic) < 10:
-                    is_likely_harmonic = True
-                    break
-        
-        score = cmnd_val * (2.0 if is_likely_harmonic else 1.0)
-        
-        if score < best_score:
-            best_score = score
-            best_candidate = tau
-    
-    tau = best_candidate
-    
+    # Step 4: Parabolic interpolation
     if tau > 0 and tau < len(cmnd) - 1:
         alpha = cmnd[tau - 1]
         beta = cmnd[tau]
@@ -116,18 +95,42 @@ def yin_pitch(frame, sample_rate, threshold=0.15):
     freq = sample_rate / peak
     
     if PITCH_MIN <= freq <= PITCH_MAX:
-        return freq
+        return freq, cmnd
     
-    return None
+    return None, cmnd
+
+# ----------------- FFT Pitch Detection -----------------
+def fft_pitch(frame, sample_rate):
+    """FFT-based pitch detection."""
+    window = np.hanning(len(frame))
+    frame = frame * window
+    
+    # Compute FFT
+    fft = np.fft.rfft(frame)
+    magnitude = np.abs(fft)
+    freqs = np.fft.rfftfreq(len(frame), 1/sample_rate)
+    
+    # Find peak in valid frequency range
+    valid_indices = np.where((freqs >= PITCH_MIN) & (freqs <= PITCH_MAX))[0]
+    
+    if len(valid_indices) == 0:
+        return None, freqs, magnitude
+    
+    peak_idx = valid_indices[np.argmax(magnitude[valid_indices])]
+    freq = freqs[peak_idx]
+    
+    return freq, freqs, magnitude
 
 def median_filter_pitch(freq):
     """Apply median filtering to stabilize pitch detection."""
     if freq is None:
+        if len(pitch_history) > 0:
+            return np.median(list(pitch_history))
         return None
     
     pitch_history.append(freq)
     
-    if len(pitch_history) < 3:
+    if len(pitch_history) < 2:
         return freq
     
     return np.median(list(pitch_history))
@@ -143,14 +146,12 @@ def audio_callback(indata, frames, time_info, status):
 class GuitarTunerGUI:
     def __init__(self, root):
         self.root = root
-        self.root.title("Pitch Detector")
-        self.root.geometry("700x700")
-        self.root.configure(bg="#1a1a2e")
+        self.root.title("Pitch Detector with Algorithm Comparison")
+        self.root.geometry("1200x800")
+        self.root.configure(bg="#1e1e1e")
         
         self.sample_rate = 44100
         self.stream = None
-        self.current_note_index = None
-        self.current_cents = 0
         
         # Create GUI elements
         self.create_widgets()
@@ -158,154 +159,125 @@ class GuitarTunerGUI:
         # Start with device selection
         self.populate_devices()
         
-        # Auto-start
-        self.root.after(100, self.auto_start)
-        
     def create_widgets(self):
+        # Main container
+        main_container = tk.Frame(self.root, bg="#1e1e1e")
+        main_container.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        
+        # Left panel - Controls and Display
+        left_panel = tk.Frame(main_container, bg="#1e1e1e", width=400)
+        left_panel.pack(side=tk.LEFT, fill=tk.BOTH, padx=(0, 10))
+        
         # Title
-        title = tk.Label(self.root, text="PITCH DETECTOR", 
-                        font=("Arial", 28, "bold"), 
-                        bg="#1a1a2e", fg="#00d4ff")
-        title.pack(pady=20)
+        title = tk.Label(left_panel, text="🎸 PITCH DETECTOR 🎸", 
+                        font=("Arial", 20, "bold"), 
+                        bg="#1e1e1e", fg="#00ff00")
+        title.pack(pady=10)
         
-        # Device selection (compact)
-        device_frame = tk.Frame(self.root, bg="#1a1a2e")
-        device_frame.pack(pady=5)
+        # Device selection
+        device_frame = tk.Frame(left_panel, bg="#1e1e1e")
+        device_frame.pack(pady=10)
         
-        tk.Label(device_frame, text="Input:", 
-                font=("Arial", 10), bg="#1a1a2e", fg="#aaaaaa").pack(side=tk.LEFT, padx=5)
+        tk.Label(device_frame, text="Audio Input:", 
+                font=("Arial", 10), bg="#1e1e1e", fg="white").pack(anchor=tk.W)
         
         self.device_var = tk.StringVar()
         self.device_combo = ttk.Combobox(device_frame, textvariable=self.device_var, 
-                                        width=35, state="readonly", font=("Arial", 9))
-        self.device_combo.pack(side=tk.LEFT, padx=5)
-        self.device_combo.bind("<<ComboboxSelected>>", self.on_device_change)
+                                        width=35, state="readonly")
+        self.device_combo.pack(pady=5)
         
-        # Main circular display
-        self.canvas = tk.Canvas(self.root, width=500, height=500, 
-                               bg="#1a1a2e", highlightthickness=0)
-        self.canvas.pack(pady=20)
+        # Start/Stop button
+        self.start_button = tk.Button(left_panel, text="START DETECTOR", 
+                                      command=self.toggle_tuner,
+                                      font=("Arial", 12, "bold"),
+                                      bg="#00aa00", fg="white",
+                                      activebackground="#00ff00",
+                                      width=20, height=2)
+        self.start_button.pack(pady=15)
         
-        # Draw the circular note wheel
-        self.draw_note_wheel()
+        # Display frame
+        display_frame = tk.Frame(left_panel, bg="#2a2a2a", relief=tk.RAISED, borderwidth=2)
+        display_frame.pack(pady=10, padx=10, fill=tk.BOTH, expand=True)
         
-        # Center displays
-        self.center_note = self.canvas.create_text(250, 200, text="--", 
-                                                   font=("Arial", 72, "bold"), 
-                                                   fill="#00d4ff")
+        # Note display
+        self.note_label = tk.Label(display_frame, text="--", 
+                                   font=("Arial", 42, "bold"),
+                                   bg="#2a2a2a", fg="#00ffff")
+        self.note_label.pack(pady=10)
         
-        self.center_freq = self.canvas.create_text(250, 270, text="--- Hz", 
-                                                   font=("Arial", 18), 
-                                                   fill="#ffffff")
+        # Frequency displays
+        freq_frame = tk.Frame(display_frame, bg="#2a2a2a")
+        freq_frame.pack(pady=5)
         
-        self.center_cents = self.canvas.create_text(250, 300, text="0 cents", 
-                                                    font=("Arial", 14), 
-                                                    fill="#aaaaaa")
+        tk.Label(freq_frame, text="YIN:", font=("Arial", 10, "bold"),
+                bg="#2a2a2a", fg="#ffaa00").grid(row=0, column=0, sticky=tk.W, padx=5)
+        self.yin_freq_label = tk.Label(freq_frame, text="--- Hz", 
+                                       font=("Arial", 10),
+                                       bg="#2a2a2a", fg="white")
+        self.yin_freq_label.grid(row=0, column=1, sticky=tk.W)
         
-        # Tuning indicator arc (will be drawn dynamically)
-        self.indicator_arc = None
+        tk.Label(freq_frame, text="FFT:", font=("Arial", 10, "bold"),
+                bg="#2a2a2a", fg="#00aaff").grid(row=1, column=0, sticky=tk.W, padx=5)
+        self.fft_freq_label = tk.Label(freq_frame, text="--- Hz", 
+                                       font=("Arial", 10),
+                                       bg="#2a2a2a", fg="white")
+        self.fft_freq_label.grid(row=1, column=1, sticky=tk.W)
         
-        # Status at bottom
-        self.status_label = tk.Label(self.root, text="Initializing...", 
-                                     font=("Arial", 10),
-                                     bg="#1a1a2e", fg="#888888")
-        self.status_label.pack(pady=10)
+        # Cents display
+        self.cents_label = tk.Label(display_frame, text="0 cents", 
+                                    font=("Arial", 12),
+                                    bg="#2a2a2a", fg="white")
+        self.cents_label.pack(pady=5)
         
-    def draw_note_wheel(self):
-        """Draw the circular note wheel."""
-        center_x, center_y = 250, 250
-        radius = 200
+        # Status
+        self.status_label = tk.Label(left_panel, text="Select device and click START", 
+                                     font=("Arial", 9),
+                                     bg="#1e1e1e", fg="#888888")
+        self.status_label.pack(pady=5)
         
-        # Draw outer circle
-        self.canvas.create_oval(center_x - radius, center_y - radius,
-                               center_x + radius, center_y + radius,
-                               outline="#333344", width=3)
+        # Right panel - Graphs
+        right_panel = tk.Frame(main_container, bg="#2a2a2a")
+        right_panel.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         
-        # Draw inner circle
-        inner_radius = 150
-        self.canvas.create_oval(center_x - inner_radius, center_y - inner_radius,
-                               center_x + inner_radius, center_y + inner_radius,
-                               outline="#333344", width=2)
+        # Create matplotlib figure
+        self.fig = Figure(figsize=(8, 8), facecolor='#2a2a2a')
         
-        # Draw note markers
-        for i, note in enumerate(NOTE_NAMES):
-            angle = (i * 30 - 90) * math.pi / 180  # Start from top, go clockwise
-            
-            # Outer position for note name
-            x = center_x + radius * 0.85 * math.cos(angle)
-            y = center_y + radius * 0.85 * math.sin(angle)
-            
-            # Note name
-            self.canvas.create_text(x, y, text=note, 
-                                   font=("Arial", 16, "bold"), 
-                                   fill="#666677", tags=f"note_{i}")
-            
-            # Tick mark
-            x1 = center_x + (radius - 20) * math.cos(angle)
-            y1 = center_y + (radius - 20) * math.sin(angle)
-            x2 = center_x + radius * math.cos(angle)
-            y2 = center_y + radius * math.sin(angle)
-            self.canvas.create_line(x1, y1, x2, y2, fill="#444455", width=2)
+        # Time domain plot
+        self.ax_time = self.fig.add_subplot(4, 1, 1)
+        self.ax_time.set_facecolor('#1e1e1e')
+        self.ax_time.set_title('Time Domain', color='white', fontsize=10)
+        self.ax_time.set_ylabel('Amplitude', color='white', fontsize=8)
+        self.ax_time.tick_params(colors='white', labelsize=7)
         
-    def highlight_note(self, note_index, cents):
-        """Highlight the detected note on the wheel."""
-        # Reset all notes to default color
-        for i in range(12):
-            self.canvas.itemconfig(f"note_{i}", fill="#666677")
+        # Magnitude spectrum (FFT)
+        self.ax_fft = self.fig.add_subplot(4, 1, 2)
+        self.ax_fft.set_facecolor('#1e1e1e')
+        self.ax_fft.set_title('FFT Magnitude Spectrum', color='white', fontsize=10)
+        self.ax_fft.set_ylabel('Magnitude', color='white', fontsize=8)
+        self.ax_fft.tick_params(colors='white', labelsize=7)
         
-        # Highlight current note
-        if note_index is not None:
-            self.canvas.itemconfig(f"note_{note_index}", fill="#00d4ff")
-            
-            # Draw tuning indicator arc
-            center_x, center_y = 250, 250
-            radius = 175
-            
-            # Calculate angle for the note
-            base_angle = note_index * 30 - 90
-            
-            # Offset based on cents (-50 to +50 cents)
-            cents_clamped = max(-50, min(50, cents))
-            angle_offset = (cents_clamped / 50) * 15  # ±15 degrees max
-            
-            start_angle = base_angle - angle_offset
-            
-            # Color based on tuning
-            if abs(cents) <= 5:
-                color = "#00ff00"
-            elif abs(cents) <= 10:
-                color = "#ffff00"
-            else:
-                color = "#ff4444"
-            
-            # Delete old indicator
-            if self.indicator_arc:
-                self.canvas.delete(self.indicator_arc)
-            
-            # Draw new indicator (small arc)
-            self.indicator_arc = self.canvas.create_arc(
-                center_x - radius, center_y - radius,
-                center_x + radius, center_y + radius,
-                start=start_angle - 5, extent=10,
-                fill=color, outline=color, width=8,
-                style=tk.ARC
-            )
-            
-            # Draw pointer
-            angle_rad = start_angle * math.pi / 180
-            x1 = center_x + 140 * math.cos(angle_rad)
-            y1 = center_y + 140 * math.sin(angle_rad)
-            x2 = center_x + 190 * math.cos(angle_rad)
-            y2 = center_y + 190 * math.sin(angle_rad)
-            
-            self.canvas.create_line(x1, y1, x2, y2, fill=color, width=6, 
-                                   tags="pointer", arrow=tk.LAST, arrowshape=(10, 12, 5))
-        else:
-            # Clear indicator
-            if self.indicator_arc:
-                self.canvas.delete(self.indicator_arc)
-            self.canvas.delete("pointer")
-    
+        # YIN difference function
+        self.ax_yin = self.fig.add_subplot(4, 1, 3)
+        self.ax_yin.set_facecolor('#1e1e1e')
+        self.ax_yin.set_title('YIN Cumulative Mean Normalized Difference', color='white', fontsize=10)
+        self.ax_yin.set_ylabel('CMND', color='white', fontsize=8)
+        self.ax_yin.tick_params(colors='white', labelsize=7)
+        
+        # Autocorrelation
+        self.ax_autocorr = self.fig.add_subplot(4, 1, 4)
+        self.ax_autocorr.set_facecolor('#1e1e1e')
+        self.ax_autocorr.set_title('Autocorrelation', color='white', fontsize=10)
+        self.ax_autocorr.set_ylabel('Correlation', color='white', fontsize=8)
+        self.ax_autocorr.set_xlabel('Lag', color='white', fontsize=8)
+        self.ax_autocorr.tick_params(colors='white', labelsize=7)
+        
+        self.fig.tight_layout()
+        
+        # Embed in tkinter
+        self.canvas = FigureCanvasTkAgg(self.fig, master=right_panel)
+        self.canvas.draw()
+        self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        
     def populate_devices(self):
         devices = sd.query_devices()
         self.input_devices = []
@@ -314,63 +286,58 @@ class GuitarTunerGUI:
             if dev['max_input_channels'] > 0:
                 self.input_devices.append((i, dev))
         
-        device_names = [f"{dev['name']}" for i, dev in self.input_devices]
+        device_names = [f"{i}: {dev['name']}" for i, dev in self.input_devices]
         self.device_combo['values'] = device_names
         
         if self.input_devices:
             self.device_combo.current(0)
     
-    def on_device_change(self, event=None):
-        """Handle device change."""
-        if is_running:
-            self.stop_tuner()
-            self.root.after(100, self.start_tuner)
-    
-    def auto_start(self):
-        """Auto-start the tuner."""
-        self.start_tuner()
-    
-    def start_tuner(self):
+    def toggle_tuner(self):
         global is_running, audio_buffer, pitch_history
         
-        selected_idx = self.device_combo.current()
-        if selected_idx < 0:
-            self.status_label.config(text="Please select an audio device")
-            return
-        
-        device_id, device = self.input_devices[selected_idx]
-        self.sample_rate = int(device['default_samplerate'])
-        
-        audio_buffer = deque(maxlen=FRAME_SIZE)
-        pitch_history.clear()
-        is_running = True
-        
-        try:
-            self.stream = sd.InputStream(
-                device=device_id,
-                channels=1,
-                samplerate=self.sample_rate,
-                blocksize=HOP_SIZE,
-                callback=audio_callback
-            )
-            self.stream.start()
+        if not is_running:
+            selected_idx = self.device_combo.current()
+            if selected_idx < 0:
+                self.status_label.config(text="Please select an audio device")
+                return
             
-            self.status_label.config(text="Listening...", fg="#00ff00")
+            device_id, device = self.input_devices[selected_idx]
+            self.sample_rate = int(device['default_samplerate'])
             
-            # Start processing thread
-            self.processing_thread = threading.Thread(target=self.process_audio, daemon=True)
-            self.processing_thread.start()
+            audio_buffer = deque(maxlen=FRAME_SIZE)
+            pitch_history.clear()
+            is_running = True
             
-        except Exception as e:
+            try:
+                self.stream = sd.InputStream(
+                    device=device_id,
+                    channels=1,
+                    samplerate=self.sample_rate,
+                    blocksize=HOP_SIZE,
+                    callback=audio_callback
+                )
+                self.stream.start()
+                
+                self.start_button.config(text="STOP DETECTOR", bg="#aa0000", activebackground="#ff0000")
+                self.device_combo.config(state="disabled")
+                self.status_label.config(text="Listening...", fg="#00ff00")
+                
+                self.processing_thread = threading.Thread(target=self.process_audio, daemon=True)
+                self.processing_thread.start()
+                
+            except Exception as e:
+                is_running = False
+                self.status_label.config(text=f"Error: {e}", fg="#ff0000")
+        else:
             is_running = False
-            self.status_label.config(text=f"Error: {e}", fg="#ff0000")
-    
-    def stop_tuner(self):
-        global is_running
-        is_running = False
-        if self.stream:
-            self.stream.stop()
-            self.stream.close()
+            if self.stream:
+                self.stream.stop()
+                self.stream.close()
+            
+            self.start_button.config(text="START DETECTOR", bg="#00aa00", activebackground="#00ff00")
+            self.device_combo.config(state="readonly")
+            self.status_label.config(text="Stopped", fg="#888888")
+            self.reset_display()
     
     def process_audio(self):
         last_update = time.time()
@@ -381,7 +348,7 @@ class GuitarTunerGUI:
                 continue
             
             now = time.time()
-            if now - last_update < 0.08:
+            if now - last_update < 0.05:
                 time.sleep(0.01)
                 continue
             
@@ -389,48 +356,125 @@ class GuitarTunerGUI:
             
             frame = np.array(list(audio_buffer))
             
-            if np.max(np.abs(frame)) < 0.01:
-                pitch_history.clear()
-                self.root.after(0, self.update_display, None, None, None, None)
+            if np.max(np.abs(frame)) < 0.001:
+                self.root.after(0, self.update_display, None, None, None, None, frame, None, None)
                 continue
             
-            freq = yin_pitch(frame, self.sample_rate)
-            freq_filtered = median_filter_pitch(freq)
+            # Detect pitch using both methods
+            yin_freq, yin_cmnd = yin_pitch(frame, self.sample_rate)
+            fft_freq, fft_freqs, fft_magnitude = fft_pitch(frame, self.sample_rate)
+            
+            # Compute autocorrelation
+            autocorr = np.correlate(frame, frame, mode='full')
+            autocorr = autocorr[len(autocorr)//2:]
+            autocorr = autocorr / autocorr[0] if autocorr[0] != 0 else autocorr
+            
+            # Use YIN for primary detection
+            freq_filtered = median_filter_pitch(yin_freq)
             
             if freq_filtered is not None:
-                result = hz_to_note(freq_filtered)
-                if result and len(result) == 4:
-                    note, hz, cents, note_index = result
-                    self.root.after(0, self.update_display, note, hz, cents, note_index)
+                note, hz, cents = hz_to_note(freq_filtered)
+                self.root.after(0, self.update_display, note, hz, cents, 
+                              yin_freq, frame, yin_cmnd, 
+                              (fft_freqs, fft_magnitude, fft_freq), autocorr)
             else:
-                self.root.after(0, self.update_display, None, None, None, None)
-    
-    def update_display(self, note, freq, cents, note_index):
+                self.root.after(0, self.update_display, None, None, None,
+                              yin_freq, frame, yin_cmnd,
+                              (fft_freqs, fft_magnitude, fft_freq), autocorr)
+
+    def update_display(self, note, freq, cents, yin_freq, time_data, yin_data, fft_data, autocorr):
+        # Update text displays
         if note:
-            self.canvas.itemconfig(self.center_note, text=note, fill="#00d4ff")
-            self.canvas.itemconfig(self.center_freq, text=f"{freq:.1f} Hz")
-            self.canvas.itemconfig(self.center_cents, text=f"{cents:+.0f} cents")
-            self.highlight_note(note_index, cents)
-            
-            if abs(cents) <= 5:
-                status_text = "IN TUNE ✓"
-                status_color = "#00ff00"
-            elif abs(cents) <= 10:
-                status_text = "Close..."
-                status_color = "#ffff00"
-            else:
-                direction = "sharp" if cents > 0 else "flat"
-                status_text = f"Too {direction}"
-                status_color = "#ff4444"
-            
-            self.status_label.config(text=status_text, fg=status_color)
+            self.note_label.config(text=note, fg="#00ffff")
+            self.cents_label.config(text=f"{cents:+.0f} cents")
         else:
-            self.canvas.itemconfig(self.center_note, text="--", fill="#666666")
-            self.canvas.itemconfig(self.center_freq, text="--- Hz")
-            self.canvas.itemconfig(self.center_cents, text="0 cents")
-            self.highlight_note(None, 0)
-            self.canvas.delete("pointer")
-            self.status_label.config(text="Waiting for sound...", fg="#888888")
+            self.note_label.config(text="--", fg="#666666")
+            self.cents_label.config(text="0 cents")
+        
+        # Update frequency labels
+        if yin_freq:
+            self.yin_freq_label.config(text=f"{yin_freq:.2f} Hz")
+        else:
+            self.yin_freq_label.config(text="--- Hz")
+            
+        if fft_data and fft_data[2]:
+            self.fft_freq_label.config(text=f"{fft_data[2]:.2f} Hz")
+        else:
+            self.fft_freq_label.config(text="--- Hz")
+        
+        # Update graphs
+        self.update_graphs(time_data, yin_data, fft_data, autocorr)
+    
+    def update_graphs(self, time_data, yin_data, fft_data, autocorr):
+        # Clear all plots
+        self.ax_time.clear()
+        self.ax_fft.clear()
+        self.ax_yin.clear()
+        self.ax_autocorr.clear()
+        
+        # Time domain
+        if time_data is not None:
+            self.ax_time.plot(time_data, color='#00ff00', linewidth=0.5)
+            self.ax_time.set_title('Time Domain', color='white', fontsize=10)
+            self.ax_time.set_ylabel('Amplitude', color='white', fontsize=8)
+            self.ax_time.grid(True, alpha=0.2)
+        
+        # FFT Magnitude
+        if fft_data is not None:
+            freqs, magnitude, peak_freq = fft_data
+            self.ax_fft.plot(freqs[:len(freqs)//4], magnitude[:len(magnitude)//4], 
+                           color='#00aaff', linewidth=0.8)
+            if peak_freq:
+                self.ax_fft.axvline(peak_freq, color='#ff0000', linestyle='--', 
+                                  linewidth=1, label=f'Peak: {peak_freq:.1f} Hz')
+                self.ax_fft.legend(fontsize=7, facecolor='#2a2a2a', 
+                                 edgecolor='white', labelcolor='white')
+            self.ax_fft.set_title('FFT Magnitude Spectrum', color='white', fontsize=10)
+            self.ax_fft.set_ylabel('Magnitude', color='white', fontsize=8)
+            self.ax_fft.set_xlabel('Frequency (Hz)', color='white', fontsize=8)
+            self.ax_fft.grid(True, alpha=0.2)
+        
+        # YIN CMND
+        if yin_data is not None:
+            self.ax_yin.plot(yin_data, color='#ffaa00', linewidth=0.8)
+            self.ax_yin.axhline(0.15, color='#ff0000', linestyle='--', 
+                              linewidth=1, alpha=0.5, label='Threshold')
+            self.ax_yin.set_title('YIN Cumulative Mean Normalized Difference', 
+                                color='white', fontsize=10)
+            self.ax_yin.set_ylabel('CMND', color='white', fontsize=8)
+            self.ax_yin.grid(True, alpha=0.2)
+            self.ax_yin.legend(fontsize=7, facecolor='#2a2a2a', 
+                             edgecolor='white', labelcolor='white')
+        
+        # Autocorrelation
+        if autocorr is not None:
+            self.ax_autocorr.plot(autocorr[:len(autocorr)//4], 
+                                color='#ff00ff', linewidth=0.8)
+            self.ax_autocorr.set_title('Autocorrelation', color='white', fontsize=10)
+            self.ax_autocorr.set_ylabel('Correlation', color='white', fontsize=8)
+            self.ax_autocorr.set_xlabel('Lag (samples)', color='white', fontsize=8)
+            self.ax_autocorr.grid(True, alpha=0.2)
+        
+        # Style all axes
+        for ax in [self.ax_time, self.ax_fft, self.ax_yin, self.ax_autocorr]:
+            ax.set_facecolor('#1e1e1e')
+            ax.tick_params(colors='white', labelsize=7)
+            ax.spines['bottom'].set_color('white')
+            ax.spines['top'].set_color('white')
+            ax.spines['left'].set_color('white')
+            ax.spines['right'].set_color('white')
+        
+        self.canvas.draw()
+    
+    def reset_display(self):
+        self.note_label.config(text="--", fg="#666666")
+        self.yin_freq_label.config(text="--- Hz")
+        self.fft_freq_label.config(text="--- Hz")
+        self.cents_label.config(text="0 cents")
+        
+        for ax in [self.ax_time, self.ax_fft, self.ax_yin, self.ax_autocorr]:
+            ax.clear()
+        self.canvas.draw()
 
 # ----------------- Main -----------------
 if __name__ == "__main__":
