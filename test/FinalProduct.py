@@ -232,7 +232,7 @@ class GuitarTunerGUI:
         left_panel.pack(side=tk.LEFT, fill=tk.BOTH, padx=(0, 10))
         
         # Title
-        title = tk.Label(left_panel, text="🎸 PITCH DETECTOR 🎸", 
+        title = tk.Label(left_panel, text="S&S Final Project", 
                         font=("Arial", 20, "bold"), 
                         bg="#1e1e1e", fg="#00ff00")
         title.pack(pady=10)
@@ -379,7 +379,7 @@ class GuitarTunerGUI:
         self.ax_autocorr.set_xlabel('Lag', color='white', fontsize=8)
         self.ax_autocorr.tick_params(colors='white', labelsize=7)
         
-        self.fig.tight_layout()
+        self.fig.tight_layout( h_pad=2.0)
         
         # Embed in tkinter
         self.canvas = FigureCanvasTkAgg(self.fig, master=right_panel)
