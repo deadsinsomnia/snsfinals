@@ -9,7 +9,6 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from scipy.signal import find_peaks
 from pydub import AudioSegment
 import sounddevice as sd
-import simpleaudio as sa
 import threading
 import time
 from collections import deque
@@ -198,9 +197,8 @@ class ModernPitchApp:
         threading.Thread(target=self._playback_and_analyze, daemon=True).start()
 
     def _playback_and_analyze(self):
-        # play using simpleaudio (int16)
-        audio_int16 = (self.audio_data * 32767).astype(np.int16)
-        self.play_obj = sa.play_buffer(audio_int16, 1, 2, self.sample_rate)
+        # play using sounddevice
+        self.play_obj = sd.play(self.audio_data, self.sample_rate)
 
         self.pitch_history.clear()
         self.time_history.clear()
@@ -210,7 +208,7 @@ class ModernPitchApp:
         for start in range(0, len(self.audio_data) - FRAME_SIZE, HOP_SIZE):
             if not self.playing:
                 break
-            if not self.play_obj.is_playing():
+            if not sd.get_stream().active:
                 break
 
             frame = self.audio_data[start:start + FRAME_SIZE]
@@ -225,8 +223,7 @@ class ModernPitchApp:
             time.sleep(HOP_SIZE / self.sample_rate * 0.3)
 
         # wait for playback to finish
-        if self.play_obj is not None:
-            self.play_obj.wait_done()
+        sd.wait()
 
         # compute final pitch (mean of pitch_history)
         if len(self.pitch_history) > 0:
@@ -358,11 +355,7 @@ class ModernPitchApp:
         # stop microphone and playback
         self.mic_running = False
         self.playing = False
-        try:
-            if self.play_obj is not None:
-                self.play_obj.stop()
-        except Exception:
-            pass
+        sd.stop()
         self.root.destroy()
 
 # -----------------------
