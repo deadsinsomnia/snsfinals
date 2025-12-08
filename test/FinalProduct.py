@@ -4,12 +4,22 @@ import sys
 from collections import deque
 import time
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, filedialog
 import threading
 from scipy import signal
+from scipy.io import wavfile
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
+
+# For audio file support
+try:
+    from pydub import AudioSegment
+    PYDUB_AVAILABLE = True
+except ImportError:
+    PYDUB_AVAILABLE = False
+    print("Warning: pydub not available. Only WAV files will be supported.")
+    print("Install with: pip install pydub")
 
 # ----------------- Configuration -----------------
 NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
@@ -21,6 +31,12 @@ PITCH_MAX = 1000
 # Circular buffer for audio
 audio_buffer = None
 is_running = False
+
+# File playback
+file_audio_data = None
+file_sample_rate = None
+file_position = 0
+playback_mode = "live"  # "live" or "file"
 
 # Pitch history for median filtering
 pitch_history = deque(maxlen=3)
@@ -35,6 +51,53 @@ def hz_to_note(freq):
     octave = n // 12 - 1
     cents = 1200 * np.log2(freq / (440 * 2**((n-69)/12)))
     return f"{note}{octave}", freq, cents
+
+# ----------------- Audio File Loading -----------------
+def load_audio_file(filepath):
+    """Load audio file and convert to mono float32 array."""
+    try:
+        # Try loading as WAV first
+        if filepath.lower().endswith('.wav'):
+            sample_rate, data = wavfile.read(filepath)
+            
+            # Convert to float32
+            if data.dtype == np.int16:
+                data = data.astype(np.float32) / 32768.0
+            elif data.dtype == np.int32:
+                data = data.astype(np.float32) / 2147483648.0
+            elif data.dtype == np.uint8:
+                data = (data.astype(np.float32) - 128) / 128.0
+            
+            # Convert to mono if stereo
+            if len(data.shape) > 1:
+                data = np.mean(data, axis=1)
+            
+            return data, sample_rate
+        
+        # Try using pydub for other formats
+        elif PYDUB_AVAILABLE:
+            audio = AudioSegment.from_file(filepath)
+            
+            # Convert to mono
+            if audio.channels > 1:
+                audio = audio.set_channels(1)
+            
+            # Convert to numpy array
+            samples = np.array(audio.get_array_of_samples(), dtype=np.float32)
+            
+            # Normalize based on sample width
+            if audio.sample_width == 2:  # 16-bit
+                samples = samples / 32768.0
+            elif audio.sample_width == 4:  # 32-bit
+                samples = samples / 2147483648.0
+            
+            return samples, audio.frame_rate
+        
+        else:
+            raise ValueError("Unsupported file format. Install pydub for MP3/other formats.")
+    
+    except Exception as e:
+        raise Exception(f"Error loading audio file: {str(e)}")
 
 # ----------------- YIN Algorithm -----------------
 def yin_pitch(frame, sample_rate, threshold=0.15):
@@ -174,17 +237,62 @@ class GuitarTunerGUI:
                         bg="#1e1e1e", fg="#00ff00")
         title.pack(pady=10)
         
-        # Device selection
-        device_frame = tk.Frame(left_panel, bg="#1e1e1e")
-        device_frame.pack(pady=10)
+        # Mode selection
+        mode_frame = tk.Frame(left_panel, bg="#1e1e1e")
+        mode_frame.pack(pady=10)
         
-        tk.Label(device_frame, text="Audio Input:", 
+        tk.Label(mode_frame, text="Mode:", 
+                font=("Arial", 10, "bold"), bg="#1e1e1e", fg="white").pack(anchor=tk.W)
+        
+        mode_btn_frame = tk.Frame(mode_frame, bg="#1e1e1e")
+        mode_btn_frame.pack(pady=5)
+        
+        self.live_mode_btn = tk.Button(mode_btn_frame, text="Live Input", 
+                                       command=self.switch_to_live,
+                                       font=("Arial", 9),
+                                       bg="#00aa00", fg="white",
+                                       width=12)
+        self.live_mode_btn.pack(side=tk.LEFT, padx=2)
+        
+        self.file_mode_btn = tk.Button(mode_btn_frame, text="Audio File", 
+                                       command=self.switch_to_file,
+                                       font=("Arial", 9),
+                                       bg="#555555", fg="white",
+                                       width=12)
+        self.file_mode_btn.pack(side=tk.LEFT, padx=2)
+        
+        # Device selection (for live mode)
+        self.device_frame = tk.Frame(left_panel, bg="#1e1e1e")
+        self.device_frame.pack(pady=10)
+        
+        tk.Label(self.device_frame, text="Audio Input:", 
                 font=("Arial", 10), bg="#1e1e1e", fg="white").pack(anchor=tk.W)
         
         self.device_var = tk.StringVar()
-        self.device_combo = ttk.Combobox(device_frame, textvariable=self.device_var, 
+        self.device_combo = ttk.Combobox(self.device_frame, textvariable=self.device_var, 
                                         width=35, state="readonly")
         self.device_combo.pack(pady=5)
+        
+        # File selection (for file mode)
+        self.file_frame = tk.Frame(left_panel, bg="#1e1e1e")
+        
+        tk.Label(self.file_frame, text="Audio File:", 
+                font=("Arial", 10), bg="#1e1e1e", fg="white").pack(anchor=tk.W)
+        
+        file_btn_frame = tk.Frame(self.file_frame, bg="#1e1e1e")
+        file_btn_frame.pack(pady=5)
+        
+        self.load_file_btn = tk.Button(file_btn_frame, text="Load File", 
+                                       command=self.load_file,
+                                       font=("Arial", 9),
+                                       bg="#0066aa", fg="white",
+                                       width=12)
+        self.load_file_btn.pack(side=tk.LEFT, padx=2)
+        
+        self.file_label = tk.Label(self.file_frame, text="No file loaded", 
+                                   font=("Arial", 8),
+                                   bg="#1e1e1e", fg="#888888")
+        self.file_label.pack(pady=2)
         
         # Start/Stop button
         self.start_button = tk.Button(left_panel, text="START DETECTOR", 
@@ -230,7 +338,7 @@ class GuitarTunerGUI:
         self.cents_label.pack(pady=5)
         
         # Status
-        self.status_label = tk.Label(left_panel, text="Select device and click START", 
+        self.status_label = tk.Label(left_panel, text="Select mode and click START", 
                                      font=("Arial", 9),
                                      bg="#1e1e1e", fg="#888888")
         self.status_label.pack(pady=5)
@@ -292,43 +400,124 @@ class GuitarTunerGUI:
         if self.input_devices:
             self.device_combo.current(0)
     
+    def switch_to_live(self):
+        global playback_mode
+        playback_mode = "live"
+        self.live_mode_btn.config(bg="#00aa00")
+        self.file_mode_btn.config(bg="#555555")
+        self.device_frame.pack(pady=10)
+        self.file_frame.pack_forget()
+        self.status_label.config(text="Live mode selected")
+    
+    def switch_to_file(self):
+        global playback_mode
+        playback_mode = "file"
+        self.file_mode_btn.config(bg="#00aa00")
+        self.live_mode_btn.config(bg="#555555")
+        self.file_frame.pack(pady=10)
+        self.device_frame.pack_forget()
+        self.status_label.config(text="File mode selected")
+    
+    def load_file(self):
+        global file_audio_data, file_sample_rate, file_position
+        
+        filetypes = [
+            ("Audio Files", "*.wav *.mp3 *.ogg *.flac *.m4a"),
+            ("WAV files", "*.wav"),
+            ("MP3 files", "*.mp3"),
+            ("All files", "*.*")
+        ]
+        
+        filepath = filedialog.askopenfilename(
+            title="Select Audio File",
+            filetypes=filetypes
+        )
+        
+        if filepath:
+            try:
+                file_audio_data, file_sample_rate = load_audio_file(filepath)
+                file_position = 0
+                
+                filename = filepath.split('/')[-1]
+                duration = len(file_audio_data) / file_sample_rate
+                self.file_label.config(
+                    text=f"{filename}\n{duration:.1f}s @ {file_sample_rate}Hz",
+                    fg="white"
+                )
+                self.status_label.config(
+                    text=f"Loaded: {filename}",
+                    fg="#00ff00"
+                )
+            except Exception as e:
+                self.status_label.config(
+                    text=f"Error loading file: {str(e)}",
+                    fg="#ff0000"
+                )
+    
     def toggle_tuner(self):
         global is_running, audio_buffer, pitch_history
         
         if not is_running:
-            selected_idx = self.device_combo.current()
-            if selected_idx < 0:
-                self.status_label.config(text="Please select an audio device")
-                return
+            if playback_mode == "live":
+                # Live mode
+                selected_idx = self.device_combo.current()
+                if selected_idx < 0:
+                    self.status_label.config(text="Please select an audio device")
+                    return
+                
+                device_id, device = self.input_devices[selected_idx]
+                self.sample_rate = int(device['default_samplerate'])
+                
+                audio_buffer = deque(maxlen=FRAME_SIZE)
+                pitch_history.clear()
+                is_running = True
+                
+                try:
+                    self.stream = sd.InputStream(
+                        device=device_id,
+                        channels=1,
+                        samplerate=self.sample_rate,
+                        blocksize=HOP_SIZE,
+                        callback=audio_callback
+                    )
+                    self.stream.start()
+                    
+                    self.start_button.config(text="STOP DETECTOR", bg="#aa0000", activebackground="#ff0000")
+                    self.device_combo.config(state="disabled")
+                    self.live_mode_btn.config(state="disabled")
+                    self.file_mode_btn.config(state="disabled")
+                    self.status_label.config(text="Listening...", fg="#00ff00")
+                    
+                    self.processing_thread = threading.Thread(target=self.process_audio, daemon=True)
+                    self.processing_thread.start()
+                    
+                except Exception as e:
+                    is_running = False
+                    self.status_label.config(text=f"Error: {e}", fg="#ff0000")
             
-            device_id, device = self.input_devices[selected_idx]
-            self.sample_rate = int(device['default_samplerate'])
-            
-            audio_buffer = deque(maxlen=FRAME_SIZE)
-            pitch_history.clear()
-            is_running = True
-            
-            try:
-                self.stream = sd.InputStream(
-                    device=device_id,
-                    channels=1,
-                    samplerate=self.sample_rate,
-                    blocksize=HOP_SIZE,
-                    callback=audio_callback
-                )
-                self.stream.start()
+            else:
+                # File mode
+                if file_audio_data is None:
+                    self.status_label.config(text="Please load an audio file first")
+                    return
+                
+                global file_position
+                file_position = 0
+                self.sample_rate = file_sample_rate
+                pitch_history.clear()
+                is_running = True
                 
                 self.start_button.config(text="STOP DETECTOR", bg="#aa0000", activebackground="#ff0000")
-                self.device_combo.config(state="disabled")
-                self.status_label.config(text="Listening...", fg="#00ff00")
+                self.load_file_btn.config(state="disabled")
+                self.live_mode_btn.config(state="disabled")
+                self.file_mode_btn.config(state="disabled")
+                self.status_label.config(text="Processing file...", fg="#00ff00")
                 
-                self.processing_thread = threading.Thread(target=self.process_audio, daemon=True)
+                self.processing_thread = threading.Thread(target=self.process_file_audio, daemon=True)
                 self.processing_thread.start()
-                
-            except Exception as e:
-                is_running = False
-                self.status_label.config(text=f"Error: {e}", fg="#ff0000")
+        
         else:
+            # Stop detector
             is_running = False
             if self.stream:
                 self.stream.stop()
@@ -336,10 +525,14 @@ class GuitarTunerGUI:
             
             self.start_button.config(text="START DETECTOR", bg="#00aa00", activebackground="#00ff00")
             self.device_combo.config(state="readonly")
+            self.load_file_btn.config(state="normal")
+            self.live_mode_btn.config(state="normal")
+            self.file_mode_btn.config(state="normal")
             self.status_label.config(text="Stopped", fg="#888888")
             self.reset_display()
     
     def process_audio(self):
+        """Process live audio input."""
         last_update = time.time()
         
         while is_running:
@@ -357,7 +550,7 @@ class GuitarTunerGUI:
             frame = np.array(list(audio_buffer))
             
             if np.max(np.abs(frame)) < 0.001:
-                self.root.after(0, self.update_display, None, None, None, None, frame, None, None)
+                self.root.after(0, self.update_display, None, None, None, None, frame, None, None, None)
                 continue
             
             # Detect pitch using both methods
@@ -381,6 +574,73 @@ class GuitarTunerGUI:
                 self.root.after(0, self.update_display, None, None, None,
                               yin_freq, frame, yin_cmnd,
                               (fft_freqs, fft_magnitude, fft_freq), autocorr)
+    
+    def process_file_audio(self):
+        """Process audio from loaded file."""
+        global file_position, is_running
+        last_update = time.time()
+        
+        while is_running and file_position < len(file_audio_data) - FRAME_SIZE:
+            now = time.time()
+            if now - last_update < 0.05:
+                time.sleep(0.01)
+                continue
+            
+            last_update = now
+            
+            # Get frame from file
+            frame = file_audio_data[file_position:file_position + FRAME_SIZE]
+            file_position += HOP_SIZE
+            
+            # Update progress
+            progress = (file_position / len(file_audio_data)) * 100
+            
+            if np.max(np.abs(frame)) < 0.001:
+                self.root.after(0, self.update_display, None, None, None, None, frame, None, None, None)
+                self.root.after(0, lambda p=progress: self.status_label.config(
+                    text=f"Processing: {p:.1f}%", fg="#00ff00"))
+                continue
+            
+            # Detect pitch using both methods
+            yin_freq, yin_cmnd = yin_pitch(frame, self.sample_rate)
+            fft_freq, fft_freqs, fft_magnitude = fft_pitch(frame, self.sample_rate)
+            
+            # Compute autocorrelation
+            autocorr = np.correlate(frame, frame, mode='full')
+            autocorr = autocorr[len(autocorr)//2:]
+            autocorr = autocorr / autocorr[0] if autocorr[0] != 0 else autocorr
+            
+            # Use YIN for primary detection
+            freq_filtered = median_filter_pitch(yin_freq)
+            
+            if freq_filtered is not None:
+                note, hz, cents = hz_to_note(freq_filtered)
+                self.root.after(0, self.update_display, note, hz, cents, 
+                              yin_freq, frame, yin_cmnd, 
+                              (fft_freqs, fft_magnitude, fft_freq), autocorr)
+            else:
+                self.root.after(0, self.update_display, None, None, None,
+                              yin_freq, frame, yin_cmnd,
+                              (fft_freqs, fft_magnitude, fft_freq), autocorr)
+            
+            self.root.after(0, lambda p=progress: self.status_label.config(
+                text=f"Processing: {p:.1f}%", fg="#00ff00"))
+        
+        # File finished
+        if is_running:
+            self.root.after(0, lambda: self.status_label.config(
+                text="File processing complete", fg="#00ff00"))
+            time.sleep(1)
+            # Auto-stop
+            is_running = False
+            self.root.after(0, self.auto_stop)
+    
+    def auto_stop(self):
+        """Auto-stop after file processing."""
+        self.start_button.config(text="START DETECTOR", bg="#00aa00", activebackground="#00ff00")
+        self.load_file_btn.config(state="normal")
+        self.live_mode_btn.config(state="normal")
+        self.file_mode_btn.config(state="normal")
 
     def update_display(self, note, freq, cents, yin_freq, time_data, yin_data, fft_data, autocorr):
         # Update text displays
