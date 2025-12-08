@@ -25,8 +25,19 @@ except ImportError:
 NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 FRAME_SIZE = 4096
 HOP_SIZE = 1024
-PITCH_MIN = 80      
+PITCH_MIN = 75      
 PITCH_MAX = 1000
+
+# Voice Range Classifications
+VOICE_RANGES = {
+    "Bass (male)": (80, 165),
+    "Baritone (male)": (100, 200),
+    "Tenor (male)": (130, 260),
+    "Alto (female)": (165, 330),
+    "Mezzo-soprano (female)": (200, 400),
+    "Soprano (female)": (260, 1000),
+    "Children": (300, 600)
+}
 
 # Circular buffer for audio
 audio_buffer = None
@@ -41,6 +52,11 @@ playback_mode = "live"  # "live" or "file"
 # Pitch history for median filtering
 pitch_history = deque(maxlen=3)
 
+# NEW: Accuracy and stability tracking
+accuracy_log = deque(maxlen=100)
+stability_log = deque(maxlen=50)
+pitch_range_log = deque(maxlen=200)  # Track pitch range over time
+
 # ----------------- Frequency to Note -----------------
 def hz_to_note(freq):
     """Convert frequency in Hz to musical note name."""
@@ -51,6 +67,31 @@ def hz_to_note(freq):
     octave = n // 12 - 1
     cents = 1200 * np.log2(freq / (440 * 2**((n-69)/12)))
     return f"{note}{octave}", freq, cents
+
+# NEW: Voice range detection
+def detect_voice_range(pitch_log):
+    """Detect voice range based on pitch history."""
+    if len(pitch_log) < 10:
+        return "Collecting data..."
+    
+    pitches = list(pitch_log)
+    min_pitch = min(pitches)
+    max_pitch = max(pitches)
+    avg_pitch = np.mean(pitches)
+    
+    # Find matching voice ranges
+    matches = []
+    for voice_type, (low, high) in VOICE_RANGES.items():
+        # Check if average pitch falls within range
+        if low <= avg_pitch <= high:
+            matches.append(voice_type)
+    
+    if matches:
+        range_str = f"{min_pitch:.0f}-{max_pitch:.0f} Hz\n"
+        range_str += " / ".join(matches)
+        return range_str
+    else:
+        return f"{min_pitch:.0f}-{max_pitch:.0f} Hz\nOut of typical ranges"
 
 # ----------------- Audio File Loading -----------------
 def load_audio_file(filepath):
@@ -206,15 +247,19 @@ def audio_callback(indata, frames, time_info, status):
     audio_buffer.extend(indata[:, 0])
 
 # ----------------- GUI Application -----------------
-class GuitarTunerGUI:
+class GUI:
     def __init__(self, root):
         self.root = root
         self.root.title("Pitch Detector with Algorithm Comparison")
-        self.root.geometry("1200x800")
+        self.root.geometry("1200x900")
         self.root.configure(bg="#1e1e1e")
         
         self.sample_rate = 44100
         self.stream = None
+        
+        # NEW: Target frequency for accuracy testing (optional)
+        self.target_freq = None  # Set to 440 for A4, etc.
+        self.show_voice_range = tk.BooleanVar(value=False)
         
         # Create GUI elements
         self.create_widgets()
@@ -260,6 +305,17 @@ class GuitarTunerGUI:
                                        bg="#555555", fg="white",
                                        width=12)
         self.file_mode_btn.pack(side=tk.LEFT, padx=2)
+        
+        # NEW: Voice range display toggle
+        voice_range_check = tk.Checkbutton(mode_frame, 
+                                          text="Show Voice Range",
+                                          variable=self.show_voice_range,
+                                          font=("Arial", 9),
+                                          bg="#1e1e1e", fg="white",
+                                          selectcolor="#2a2a2a",
+                                          activebackground="#1e1e1e",
+                                          activeforeground="white")
+        voice_range_check.pack(pady=5)
         
         # Device selection (for live mode)
         self.device_frame = tk.Frame(left_panel, bg="#1e1e1e")
@@ -337,6 +393,19 @@ class GuitarTunerGUI:
                                     bg="#2a2a2a", fg="white")
         self.cents_label.pack(pady=5)
         
+        # NEW: Voice range display
+        self.voice_range_label = tk.Label(display_frame, text="", 
+                                         font=("Arial", 9),
+                                         bg="#2a2a2a", fg="#ffff00",
+                                         justify=tk.CENTER)
+        self.voice_range_label.pack(pady=5)
+        
+        # NEW: Stability display
+        self.stability_label = tk.Label(display_frame, text="", 
+                                       font=("Arial", 8),
+                                       bg="#2a2a2a", fg="#aaaaaa")
+        self.stability_label.pack(pady=2)
+        
         # Status
         self.status_label = tk.Label(left_panel, text="Select mode and click START", 
                                      font=("Arial", 9),
@@ -379,7 +448,7 @@ class GuitarTunerGUI:
         self.ax_autocorr.set_xlabel('Lag', color='white', fontsize=8)
         self.ax_autocorr.tick_params(colors='white', labelsize=7)
         
-        self.fig.tight_layout( h_pad=2.0)
+        self.fig.tight_layout(pad=3.0, h_pad=2.5)
         
         # Embed in tkinter
         self.canvas = FigureCanvasTkAgg(self.fig, master=right_panel)
@@ -455,7 +524,7 @@ class GuitarTunerGUI:
                 )
     
     def toggle_tuner(self):
-        global is_running, audio_buffer, pitch_history
+        global is_running, audio_buffer, pitch_history, pitch_range_log, stability_log, accuracy_log
         
         if not is_running:
             if playback_mode == "live":
@@ -470,6 +539,9 @@ class GuitarTunerGUI:
                 
                 audio_buffer = deque(maxlen=FRAME_SIZE)
                 pitch_history.clear()
+                pitch_range_log.clear()
+                stability_log.clear()
+                accuracy_log.clear()
                 is_running = True
                 
                 try:
@@ -505,6 +577,9 @@ class GuitarTunerGUI:
                 file_position = 0
                 self.sample_rate = file_sample_rate
                 pitch_history.clear()
+                pitch_range_log.clear()
+                stability_log.clear()
+                accuracy_log.clear()
                 is_running = True
                 
                 self.start_button.config(text="STOP DETECTOR", bg="#aa0000", activebackground="#ff0000")
@@ -557,6 +632,15 @@ class GuitarTunerGUI:
             yin_freq, yin_cmnd = yin_pitch(frame, self.sample_rate)
             fft_freq, fft_freqs, fft_magnitude = fft_pitch(frame, self.sample_rate)
             
+            # NEW: Compare YIN and FFT for harmonic detection
+            if yin_freq and fft_freq:
+                freq_diff = abs(yin_freq - fft_freq)
+                if freq_diff > 20:
+                    ratio = fft_freq / yin_freq
+                    if 1.9 < ratio < 2.1 or 2.9 < ratio < 3.1:
+                        print(f"⚠️ FFT picked harmonic ({fft_freq:.1f} Hz, {ratio:.1f}x)")
+                        print(f"✅ YIN found fundamental ({yin_freq:.1f} Hz)")
+            
             # Compute autocorrelation
             autocorr = np.correlate(frame, frame, mode='full')
             autocorr = autocorr[len(autocorr)//2:]
@@ -565,7 +649,25 @@ class GuitarTunerGUI:
             # Use YIN for primary detection
             freq_filtered = median_filter_pitch(yin_freq)
             
+            # NEW: Track accuracy and stability
             if freq_filtered is not None:
+                # Track pitch range
+                pitch_range_log.append(freq_filtered)
+                
+                # Accuracy tracking (if target frequency is set)
+                if self.target_freq:
+                    error_percent = abs(freq_filtered - self.target_freq) / self.target_freq * 100
+                    accuracy = 100 - error_percent
+                    accuracy_log.append(accuracy)
+                    
+                    avg_accuracy = np.mean(list(accuracy_log))
+                    print(f"Accuracy: {accuracy:.1f}% (avg: {avg_accuracy:.1f}%)")
+                
+                # Stability tracking
+                if len(pitch_history) >= 3:
+                    std_dev = np.std(list(pitch_history))
+                    stability_log.append(std_dev)
+                
                 note, hz, cents = hz_to_note(freq_filtered)
                 self.root.after(0, self.update_display, note, hz, cents, 
                               yin_freq, frame, yin_cmnd, 
@@ -605,6 +707,15 @@ class GuitarTunerGUI:
             yin_freq, yin_cmnd = yin_pitch(frame, self.sample_rate)
             fft_freq, fft_freqs, fft_magnitude = fft_pitch(frame, self.sample_rate)
             
+            # NEW: Compare YIN and FFT for harmonic detection
+            if yin_freq and fft_freq:
+                freq_diff = abs(yin_freq - fft_freq)
+                if freq_diff > 20:
+                    ratio = fft_freq / yin_freq
+                    if 1.9 < ratio < 2.1 or 2.9 < ratio < 3.1:
+                        print(f"⚠️ FFT picked harmonic ({fft_freq:.1f} Hz, {ratio:.1f}x)")
+                        print(f"✅ YIN found fundamental ({yin_freq:.1f} Hz)")
+            
             # Compute autocorrelation
             autocorr = np.correlate(frame, frame, mode='full')
             autocorr = autocorr[len(autocorr)//2:]
@@ -613,7 +724,14 @@ class GuitarTunerGUI:
             # Use YIN for primary detection
             freq_filtered = median_filter_pitch(yin_freq)
             
+            # NEW: Track stability and pitch range
             if freq_filtered is not None:
+                pitch_range_log.append(freq_filtered)
+                
+                if len(pitch_history) >= 3:
+                    std_dev = np.std(list(pitch_history))
+                    stability_log.append(std_dev)
+                
                 note, hz, cents = hz_to_note(freq_filtered)
                 self.root.after(0, self.update_display, note, hz, cents, 
                               yin_freq, frame, yin_cmnd, 
@@ -626,12 +744,20 @@ class GuitarTunerGUI:
             self.root.after(0, lambda p=progress: self.status_label.config(
                 text=f"Processing: {p:.1f}%", fg="#00ff00"))
         
-        # File finished
+        # File finished - NEW: Print summary statistics
         if is_running:
+            print(f"\n📊 Summary Statistics:")
+            if len(stability_log) > 0:
+                avg_stability = np.mean(list(stability_log))
+                print(f"Average Stability: ±{avg_stability:.2f} Hz")
+            
+            if len(pitch_range_log) > 0:
+                print(f"\nDetected Voice Range:")
+                print(detect_voice_range(pitch_range_log))
+            
             self.root.after(0, lambda: self.status_label.config(
                 text="File processing complete", fg="#00ff00"))
             time.sleep(1)
-            # Auto-stop
             is_running = False
             self.root.after(0, self.auto_stop)
     
@@ -661,6 +787,24 @@ class GuitarTunerGUI:
             self.fft_freq_label.config(text=f"{fft_data[2]:.2f} Hz")
         else:
             self.fft_freq_label.config(text="--- Hz")
+        
+        # NEW: Update voice range display
+        if self.show_voice_range.get() and len(pitch_range_log) > 0:
+            voice_range_text = detect_voice_range(pitch_range_log)
+            self.voice_range_label.config(text=f"Voice Range:\n{voice_range_text}")
+        else:
+            self.voice_range_label.config(text="")
+        
+        # NEW: Update stability display
+        if len(stability_log) > 0:
+            avg_stability = np.mean(list(stability_log))
+            max_stability = max(list(stability_log))
+            min_stability = min(list(stability_log))
+            self.stability_label.config(
+                text=f"Stability:\nAvg: ±{avg_stability:.2f} Hz\nRange: ±{min_stability:.2f} to ±{max_stability:.2f} Hz"
+            )
+        else:
+            self.stability_label.config(text="")
         
         # Update graphs
         self.update_graphs(time_data, yin_data, fft_data, autocorr)
@@ -731,6 +875,8 @@ class GuitarTunerGUI:
         self.yin_freq_label.config(text="--- Hz")
         self.fft_freq_label.config(text="--- Hz")
         self.cents_label.config(text="0 cents")
+        self.voice_range_label.config(text="")
+        self.stability_label.config(text="")
         
         for ax in [self.ax_time, self.ax_fft, self.ax_yin, self.ax_autocorr]:
             ax.clear()
@@ -739,5 +885,5 @@ class GuitarTunerGUI:
 # ----------------- Main -----------------
 if __name__ == "__main__":
     root = tk.Tk()
-    app = GuitarTunerGUI(root)
+    app = GUI(root)
     root.mainloop()
